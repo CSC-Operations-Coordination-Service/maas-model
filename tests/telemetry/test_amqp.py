@@ -159,3 +159,74 @@ def test_disabled_paths():
     with telemetry.amqp.consume_span(Msg(None), queue="q", body={}) as cs:
         cs.outcome("ack")
     telemetry.amqp.returned("ex", "rk", "r")
+
+
+def test_publish_span_merges_headers(telemetry_capture):
+    given = {"maas.replay": "true"}
+    with telemetry.amqp.publish_span("e", "rk", headers=given) as headers:
+        assert headers["maas.replay"] == "true"
+        assert "traceparent" in headers
+    assert given == {"maas.replay": "true"}
+
+
+def test_publish_span_trace_keys_win(telemetry_capture):
+    given = {"traceparent": "stale"}
+    with telemetry.amqp.publish_span("e", "rk", headers=given) as headers:
+        assert headers["traceparent"] != "stale"
+    assert given == {"traceparent": "stale"}
+
+
+def test_publish_span_drops_stale_trace_keys(telemetry_capture):
+    given = {"traceparent": "x", "tracestate": "y", "baggage": "z=1", "k": "v"}
+    with telemetry.amqp.publish_span("e", "rk", headers=given) as headers:
+        assert headers["traceparent"] != "x"
+        assert "tracestate" not in headers
+        assert "baggage" not in headers
+        assert headers["k"] == "v"
+
+
+def test_publish_span_disabled_returns_copy_of_headers():
+    _state.reset()
+    given = {"x": "1"}
+    with telemetry.amqp.publish_span("e", "rk", headers=given) as headers:
+        assert headers == {"x": "1"}
+        assert headers is not given
+
+
+def test_publish_span_new_trace_is_a_root_with_links(telemetry_capture):
+    with telemetry.span("outer") as outer:
+        link = telemetry.current_span_context()
+        with telemetry.amqp.publish_span(
+            "e", "rk", links=[link], new_trace=True
+        ) as headers:
+            pass
+    pub = telemetry_capture.span("publish e")
+    assert pub.parent is None
+    assert len(pub.links) == 1
+    assert pub.context.trace_id != telemetry_capture.span("outer").context.trace_id
+    assert format(pub.context.trace_id, "032x") in headers["traceparent"]
+
+
+def test_publish_span_new_trace_keeps_current_baggage(telemetry_capture):
+    with telemetry.baggage({"maas.origin.interface": "X"}), telemetry.span("outer"):
+        with telemetry.amqp.publish_span("e", "rk", new_trace=True) as headers:
+            pass
+    assert "maas.origin.interface=X" in headers["baggage"]
+    outer = telemetry_capture.span("outer").context.trace_id
+    assert format(outer, "032x") not in headers["traceparent"]
+    pub = telemetry_capture.span("publish e")
+    assert format(pub.context.trace_id, "032x") in headers["traceparent"]
+
+
+def test_publish_span_default_is_child(telemetry_capture):
+    with telemetry.span("outer"):
+        with telemetry.amqp.publish_span("e", "rk"):
+            pass
+    pub = telemetry_capture.span("publish e")
+    assert pub.parent.span_id == telemetry_capture.span("outer").context.span_id
+
+
+def test_publish_span_new_trace_disabled_is_harmless():
+    _state.reset()
+    with telemetry.amqp.publish_span("e", "rk", new_trace=True) as headers:
+        assert headers == {}

@@ -18,6 +18,8 @@ from maas_model.telemetry.tracing import span
 
 LOGGER = logging.getLogger("Telemetry")
 
+_TRACE_KEYS = frozenset({"traceparent", "tracestate", "baggage"})
+
 
 def inject(headers: Optional[dict] = None) -> dict:
     """
@@ -81,6 +83,8 @@ def publish_span(
     body_size: Optional[int] = None,
     links: Iterable[Any] = (),
     attributes: Optional[Mapping] = None,
+    headers: Optional[Mapping] = None,
+    new_trace: bool = False,
 ):
     """
     PRODUCER span around a publish, yielding the headers to publish with
@@ -88,11 +92,28 @@ def publish_span(
         with publish_span(exchange, routing_key) as headers:
             producer.publish(body, headers=headers)
 
-    Disabled, it yields {}. Exceptions propagate.
+    headers are merged into the yielded dict, the trace keys winning, and are
+    never mutated. Disabled, it yields a copy of headers, or {}. Exceptions
+    propagate.
+
+    new_trace starts the span as a new root, whatever span is current, for
+    messages aggregating several origins: they are kept as links. It starts a
+    new trace but keeps the current baggage, which the headers carry: wrap the
+    call in baggage() to set what an aggregated message should carry.
+    Disabled, it has no effect.
     """
     if not STATE.enabled:
-        yield {}
+        yield dict(headers or {})
         return
+
+    parent = None
+    if new_trace:
+        try:
+            from opentelemetry import context as otel_context
+
+            parent = otel_context.Context()
+        except Exception:  # pylint: disable=broad-except
+            LOGGER.debug("new trace context failed", exc_info=True)
 
     attrs = {
         "messaging.system": "rabbitmq",
@@ -114,10 +135,15 @@ def publish_span(
 
     outcome = "ok"
     with span(
-        f"publish {exchange}", kind="producer", attributes=attrs, links=links
+        f"publish {exchange}", kind="producer", attributes=attrs, links=links, parent=parent
     ):
         try:
-            yield inject({})
+            carried = {
+                key: value
+                for key, value in (headers or {}).items()
+                if key not in _TRACE_KEYS
+            }
+            yield inject(carried)
         except BaseException:
             outcome = "error"
             raise
@@ -176,6 +202,19 @@ def _join(value) -> Optional[str]:
     return None
 
 
+def _origin_interface(parent) -> dict:
+    """the maas.origin.interface baggage of a context, as span attributes"""
+    try:
+        from opentelemetry import baggage
+
+        value = baggage.get_baggage(semconv.ATTR_ORIGIN_INTERFACE, parent)
+        if value:
+            return {semconv.ATTR_ORIGIN_INTERFACE: str(value)}
+    except Exception:  # pylint: disable=broad-except
+        LOGGER.debug("baggage read failed", exc_info=True)
+    return {}
+
+
 def _body_attributes(body) -> dict:
     attrs = {}
     if not isinstance(body, Mapping):
@@ -198,6 +237,30 @@ def _body_attributes(body) -> dict:
 
 
 @contextlib.contextmanager
+def _attached(context):
+    """
+    make an extracted context current for the span, so that its baggage is
+    carried on by what the consumer publishes; nothing to do for None
+    """
+    token = None
+    if context is not None:
+        try:
+            from opentelemetry import context as otel_context
+
+            token = otel_context.attach(context)
+        except Exception:  # pylint: disable=broad-except
+            LOGGER.debug("context attach failed", exc_info=True)
+    try:
+        yield
+    finally:
+        if token is not None:
+            try:
+                otel_context.detach(token)
+            except Exception:  # pylint: disable=broad-except
+                LOGGER.debug("context detach failed", exc_info=True)
+
+
+@contextlib.contextmanager
 def consume_span(message, *, queue: str, body: Any = None):
     """
     CONSUMER span around the processing of a received message
@@ -215,6 +278,7 @@ def consume_span(message, *, queue: str, body: Any = None):
         from opentelemetry.context import Context
 
         parent = extract(getattr(message, "headers", None))
+        incoming = parent
         if parent is None:
             parent = Context()
         attrs = {
@@ -225,6 +289,7 @@ def consume_span(message, *, queue: str, body: Any = None):
             "messaging.destination.subscription.name": queue,
             semconv.ATTR_REDELIVERED: redelivered == "true",
         }
+        attrs.update(_origin_interface(parent))
         attrs.update(_body_attributes(body))
         documents = body.get("document_ids") if isinstance(body, Mapping) else None
     except Exception:  # pylint: disable=broad-except
@@ -233,7 +298,7 @@ def consume_span(message, *, queue: str, body: Any = None):
         return
 
     start = time.perf_counter()
-    with span(
+    with _attached(incoming), span(
         f"process {queue}", kind="consumer", attributes=attrs, parent=parent
     ) as consumed:
         scope = ConsumeScope(consumed)
